@@ -63,11 +63,36 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
       if (item.type === 'text') item.text = text; else item.caption = text;
     }
     if (body.at !== undefined) { item.at = futureAt(body.at); delete item.retryAt; delete item.notifiedDown; delete item.lastErr; }
+    if (body.repeat !== undefined) { const rp = repOpts(body); item.repeat = rp.repeat; item.days = rp.days; }
+    if (body.at !== undefined || body.repeat !== undefined) withDom(item);
   };
   // ---- uploads: the page sends the raw file, we check it really is that kind of file, keep it, and hand back a one-time token ----
-  const pend = new Map(), UP = { image: { max: 6e6, ext: 'jpg' }, video: { max: 16e6, ext: 'mp4' }, audio: { max: 8e6 } };
+  const DOC = { pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', txt: 'text/plain', csv: 'text/csv', zip: 'application/zip', rtf: 'application/rtf', vcf: 'text/vcard' };
+  const pend = new Map(), UP = { image: { max: 6e6, ext: 'jpg' }, video: { max: 16e6, ext: 'mp4' }, audio: { max: 8e6 }, document: { max: 16e6 } };
+  const FONTV = [0, 1, 2, 6, 7, 8, 9, 10], hexOk = h => /^#[0-9a-f]{6}$/i.test(String(h || ''));
+  const repOpts = b => {                                            // none / hourly / daily / weekly / monthly / chosen weekdays (0 = Sunday)
+    const r = String(b.repeat || 'none'); if (!['none', 'hourly', 'daily', 'weekly', 'monthly', 'days'].includes(r)) throw E(400, 'Unknown repeat.');
+    let days = []; if (r === 'days') { days = [...new Set((Array.isArray(b.days) ? b.days : []).map(Number).filter(n => Number.isInteger(n) && n >= 0 && n <= 6))].sort(); if (!days.length) throw E(400, 'Pick at least one day.'); }
+    return { repeat: r, days };
+  };
+  const withDom = p => { if (p.repeat === 'monthly') p.dom = new Date(p.at + Number(W.CFG.tz || 0) * 36e5).getUTCDate(); else delete p.dom; return p; };   // keeps the 31st on the 30th/28th without drifting
+  const postOpts = (uid, o = {}) => {                               // who sees it, who does not, who is tagged
+    const lists = W.load(uid, 'lists', {}), groups = W.load(uid, 'groups', {}), r = {}, aud = String(o.aud || 'all');
+    if (aud.startsWith('list:')) { if (!has(lists, aud.slice(5))) throw E(400, 'That list no longer exists.'); } else if (!['all', 'personal', 'groups'].includes(aud)) throw E(400, 'Unknown audience.');
+    r.aud = aud; r.exclude = [...new Set(parseNumbers(o.exclude || '').items)].slice(0, 500);
+    r.excludeLists = [...new Set((Array.isArray(o.excludeLists) ? o.excludeLists : []).map(String).filter(n => has(lists, n)))];
+    r.excludeGroups = [...new Set((Array.isArray(o.excludeGroups) ? o.excludeGroups : []).map(String).filter(id => has(groups, id)))];
+    const t = o.tag || {};
+    if (t.kind === 'random') r.tag = {};
+    else if (t.kind === 'numbers') { const n = parseNumbers(t.numbers || '').items.slice(0, 50); if (!n.length) throw E(400, 'Enter at least one number to tag.'); r.tag = { numbers: n }; }
+    else if (t.kind === 'list') { if (!has(lists, String(t.list))) throw E(400, 'Pick a list to tag.'); r.tag = { list: String(t.list) }; }
+    else if (t.kind === 'group') { if (!has(groups, String(t.group))) throw E(400, 'Pick a group to tag.'); r.tag = { group: String(t.group) }; }
+    return r;
+  };
   setInterval(() => { const t = Date.now(); for (const [k, v] of pend) if (t - v.at > 36e5) pend.delete(k); }, 6e5).unref();
-  const sniff = (b, type) => {
+  const sniff = (b, type, name) => {
+    if (type === 'document') { const ext = String(name || '').split('.').pop().toLowerCase(); if (!has(DOC, ext)) return null; const h = b.subarray(0, 4);
+      const ok = ext === 'pdf' ? b.subarray(0, 4).toString() === '%PDF' : ['docx', 'xlsx', 'pptx', 'zip'].includes(ext) ? h[0] === 0x50 && h[1] === 0x4B : ['doc', 'xls', 'ppt'].includes(ext) ? h[0] === 0xD0 && h[1] === 0xCF : ext === 'rtf' ? b.subarray(0, 5).toString() === '{\\rtf' : !b.subarray(0, 2048).includes(0); return ok ? ext : null; }
     if (type === 'image') return b[0] === 0xFF && b[1] === 0xD8 ? 'jpg' : b.subarray(1, 4).toString() === 'PNG' ? 'png' : null;
     if (type === 'video') return b.subarray(4, 8).toString() === 'ftyp' ? 'mp4' : null;
     return b.subarray(0, 4).toString() === 'OggS' ? 'ogg' : (b.subarray(0, 3).toString() === 'ID3' || (b[0] === 0xFF && (b[1] & 0xE0) === 0xE0)) ? 'mp3' : null;
@@ -78,19 +103,18 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     if (Number(req.headers['content-length'] || 0) > UP[type].max) throw E(413, `That file is too big. The limit is ${UP[type].max / 1e6} MB.`);
     const chunks = []; let n = 0;
     await new Promise((ok, bad) => { req.on('data', c => { n += c.length; if (n > UP[type].max) { bad(E(413, `That file is too big. The limit is ${UP[type].max / 1e6} MB.`)); req.destroy(); } else chunks.push(c); }); req.on('end', ok); req.on('error', () => bad(E(400, 'The upload was interrupted.'))); });
-    const buf = Buffer.concat(chunks), ext = n > 12 ? sniff(buf, type) : null;
-    if (!ext) throw E(400, type === 'audio' ? 'Use an MP3 or OGG audio file.' : type === 'video' ? 'Use an MP4 video.' : 'Use a JPG or PNG photo.');
+    const fileName = String(q.get('name') || 'file').split(/[\\/]/).pop().replace(/[^\w.\- ()]/g, '_').slice(0, 80) || 'file';
+    const buf = Buffer.concat(chunks), ext = n > 4 ? sniff(buf, type, fileName) : null;
+    if (!ext) throw E(400, type === 'audio' ? 'Use an MP3 or OGG audio file.' : type === 'video' ? 'Use an MP4 video.' : type === 'document' ? 'Use a PDF, Word, Excel, PowerPoint, text, CSV or ZIP file.' : 'Use a JPG or PNG photo.');
     const dir = `${W.udir(uid)}/media`; fs.mkdirSync(dir, { recursive: true }); const file = `${dir}/${Date.now()}.${ext}`; fs.writeFileSync(file, buf);
-    const token = crypto.randomBytes(8).toString('hex'); pend.set(uid + ':' + token, { file, type, at: Date.now() }); return { token, size: n };
+    const token = crypto.randomBytes(8).toString('hex'); pend.set(uid + ':' + token, { file, type, at: Date.now(), fileName, mime: DOC[ext] }); return { token, size: n, fileName };
   };
-  const takeUpload = (uid, token, type) => {
-    const k = uid + ':' + String(token || ''), u = pend.get(k); if (!u || u.type !== type || !fs.existsSync(u.file)) throw E(400, 'Upload the file again. It expired.');
-    return u.file;
-  };
+  const peekUpload = (uid, token, type) => { const u = pend.get(uid + ':' + String(token || '')); if (!u || u.type !== type || !fs.existsSync(u.file)) throw E(400, 'Upload the file again. It expired.'); return u; };
+  const takeUpload = (uid, token, type) => peekUpload(uid, token, type).file;
   const launch = async (uid, p, body) => {                           // post now, or schedule: shared by new posts and templates
     if (!W.linked(uid)) throw E(400, 'Link WhatsApp first.');
     if (body.when === 'later') {
-      const at = futureAt(body.at), P = W.load(uid, 'posts', []); P.push({ ...p, at, repeat: 'none', status: 'scheduled' }); W.save(uid, 'posts', P); W.logActivity(uid, 'app-schedule-post', p.id);
+      const at = futureAt(body.at), rp = repOpts(body), P = W.load(uid, 'posts', []); P.push(withDom({ ...p, at, ...rp, status: 'scheduled' })); W.save(uid, 'posts', P); W.logActivity(uid, 'app-schedule-post', p.id);
       return { scheduled: true, at };
     }
     if (!W.isUp(uid)) throw E(400, 'WhatsApp is not connected right now.');
@@ -139,12 +163,12 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
           scheduledPosts: W.load(uid, 'posts', []).filter(x => x.status === 'scheduled').length, scheduledMessages: W.load(uid, 'msgs', []).filter(x => x.status === 'scheduled').length,
           lists: Object.keys(W.load(uid, 'lists', {})).length + Object.keys(W.load(uid, 'grouplists', {})).length
         },
-        features: { post: canSee(uid, '✍️ Post'), schedule: canSee(uid, '🗓 Schedule a post'), messages: canSee(uid, '✉️ Messages'), sending: canSee(uid, '📡 Sending now'), lists: canSee(uid, '🏷 Lists'), glists: canSee(uid, '📚 Group lists'), inbox: canSee(uid, '📩 Inbox'), tpl: canSee(uid, '📋 My templates'), aset: canSee(uid, '🔢 Default limit'), afeat: canSee(uid, '🌐 Default features'), ufeat: canSee(uid, '🧑 User features'), apl: canSee(uid, '📖 List plans'), abc: canSee(uid, '📢 Broadcast'), anot: canSee(uid, '📌 Pin notice'), ares: canSee(uid, '📊 Results'), ain: canSee(uid, '📥 Admin inbox'), arep: canSee(uid, '↩️ Reply user'), links: canSee(uid, '🔗 Group links'), deadl: canSee(uid, '🧾 Review dead links'), clean: canSee(uid, '🧹 Clean dead links'), exportn: canSee(uid, '📤 Export numbers'), dedupe: canSee(uid, '🧹 Fix duplicates'), admin: canSee(uid, '🛠 Admin'), au: canSee(uid, '📋 List users'), ap: canSee(uid, '🕒 Pending'), contacts: canSee(uid, '📈 Summary'), reach: canSee(uid, '📊 Reach-out stats'), queue: canSee(uid, '🗂 Queue many'), col: canSee(uid, '⭐ Saved colours'), unsend: canSee(uid, '🗑 Delete a sent post'), media: canSee(uid, '🖼 Image'), ref: canSee(uid, '🎁 Refer a friend'), groups: canSee(uid, '👪 Groups & links'), excl: canSee(uid, '🚫 Exclusions'), plan: canSee(uid, '💳 Plan'), insights: canSee(uid, '📊 Insights') }
+        features: { post: canSee(uid, '✍️ Post'), schedule: canSee(uid, '🗓 Schedule a post'), messages: canSee(uid, '✉️ Messages'), sending: canSee(uid, '📡 Sending now'), lists: canSee(uid, '🏷 Lists'), glists: canSee(uid, '📚 Group lists'), inbox: canSee(uid, '📩 Inbox'), tpl: canSee(uid, '📋 My templates'), apoll: canSee(uid, '🗳 New poll'), alog: canSee(uid, '🧾 Activity log'), adel: canSee(uid, '🗄 Deleted accounts'), ajobs: canSee(uid, '📡 All sending'), aadm: W.isOwner(uid), aset: canSee(uid, '🔢 Default limit'), afeat: canSee(uid, '🌐 Default features'), ufeat: canSee(uid, '🧑 User features'), apl: canSee(uid, '📖 List plans'), abc: canSee(uid, '📢 Broadcast'), anot: canSee(uid, '📌 Pin notice'), ares: canSee(uid, '📊 Results'), ain: canSee(uid, '📥 Admin inbox'), arep: canSee(uid, '↩️ Reply user'), links: canSee(uid, '🔗 Group links'), deadl: canSee(uid, '🧾 Review dead links'), clean: canSee(uid, '🧹 Clean dead links'), exportn: canSee(uid, '📤 Export numbers'), dedupe: canSee(uid, '🧹 Fix duplicates'), admin: canSee(uid, '🛠 Admin'), au: canSee(uid, '📋 List users'), ap: canSee(uid, '🕒 Pending'), contacts: canSee(uid, '📈 Summary'), reach: canSee(uid, '📊 Reach-out stats'), queue: canSee(uid, '🗂 Queue many'), col: canSee(uid, '⭐ Saved colours'), unsend: canSee(uid, '🗑 Delete a sent post'), media: canSee(uid, '🖼 Image'), ref: canSee(uid, '🎁 Refer a friend'), groups: canSee(uid, '👪 Groups & links'), excl: canSee(uid, '🚫 Exclusions'), plan: canSee(uid, '💳 Plan'), insights: canSee(uid, '📊 Insights') }
       };
     },
     'GET /api/posts': uid => {
       need(uid, '🗓 Schedule a post');
-      return { posts: W.load(uid, 'posts', []).filter(p => p.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(p => ({ id: p.id, type: p.type, text: p.type === 'text' ? p.text || '' : p.caption || '', at: p.at, repeat: p.repeat || 'none', bg: p.bg || null })) };
+      return { posts: W.load(uid, 'posts', []).filter(p => p.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(p => ({ id: p.id, type: p.type, text: p.type === 'text' ? p.text || '' : p.caption || '', at: p.at, repeat: p.repeat || 'none', days: p.days || [], bg: p.bg || null })) };
     },
     'DELETE /api/posts/:id': (uid, { id }) => {
       need(uid, '🗓 Schedule a post');
@@ -155,11 +179,14 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
       need(uid, '✍️ Post'); const kind = has(UP, body.type) ? body.type : 'text', pf = W.prof(uid), id = Date.now(); let p;
       if (kind === 'text') {
         const text = String(body.text ?? '').trim(); if (!text) throw E(400, 'Write something first.'); if (text.length > 700) throw E(400, 'Keep it under 700 characters.');
-        p = { type: 'text', text, bg: /^#[0-9a-f]{6}$/i.test(body.bg || '') ? body.bg.toUpperCase() : pf.color, tc: pf.textColor, font: pf.font, aud: 'all', id };
+        const bg = hexOk(body.bg) ? body.bg.toUpperCase() : pf.color, tc = hexOk(body.tc) ? body.tc.toUpperCase() : pf.textColor, font = body.font !== undefined && body.font !== '' && FONTV.includes(Number(body.font)) ? Number(body.font) : pf.font;
+        if (bg !== pf.color || tc !== pf.textColor || font !== pf.font) { pf.color = bg; pf.textColor = tc; pf.font = font; W.save(uid, 'profile', pf); }   // remembered for next time, like the bot
+        p = { type: 'text', text, bg, tc, font, aud: 'all', id };
       } else {
         const caption = String(body.caption ?? '').trim(); if (caption.length > 700) throw E(400, 'Keep the caption under 700 characters.');
         p = { type: kind, file: takeUpload(uid, body.upload, kind), ...(kind !== 'audio' && caption ? { caption } : {}), bg: pf.color, tc: pf.textColor, font: pf.font, aud: 'all', id };
       }
+      Object.assign(p, postOpts(uid, body.opts));
       const sg = W.checkSpam(uid, p); if (!sg.ok) throw E(400, `This post ${sg.reason}.`);
       const name = String(body.saveAs ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 30);
       if (name && canSee(uid, '📄 Templates')) { const T = W.load(uid, 'templates', []); if (T.length < 30) { T.push({ name, p: { ...p, id: undefined } }); W.save(uid, 'templates', T); } }
@@ -373,6 +400,54 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
       if (b.reset) { if (!t) throw E(400, 'Pick a user to reset.'); bot.featReset(t); W.logActivity(uid, 'feat-reset', t); return { ok: true }; }
       if (!bot.featSet(t || null, String(b.key || ''), !!b.on)) throw E(400, 'Unknown feature.'); W.logActivity(uid, 'feat-toggle', t || 'everyone', `${b.key} -> ${b.on ? 'on' : 'off'}`); return { ok: true };
     },
+    // ---- owner only: who the admins are and what each may do ----
+    'GET /api/admin/admins': uid => {
+      if (!W.isOwner(uid)) throw E(403, 'Only the owner can manage admins.'); const P = W.load('_g', 'admin_perms', {}), keys = Object.keys(bot.perms || {});
+      return { perms: bot.perms || {}, admins: W.adminList().map(id => ({ id: String(id), name: W.prof(String(id)).name || '', owner: W.isOwner(id), perms: W.isOwner(id) ? keys : (P[String(id)] ?? keys) })) };
+    },
+    'POST /api/admin/admins': (uid, _p, b) => {
+      if (!W.isOwner(uid)) throw E(403, 'Only the owner can manage admins.'); const id = String(b.id || '').trim();
+      if (!/^\d{1,20}$/.test(id)) throw E(400, 'Enter a valid Telegram user ID.'); if (W.adminList().includes(id)) throw E(400, 'That person is already an admin.');
+      W.setAdmins([...new Set([...W.adminList().filter(x => !W.isOwner(x)), id])]); const P = W.load('_g', 'admin_perms', {}); P[id] ??= []; W.save('_g', 'admin_perms', P);   // a new admin starts with no access
+      bot.refreshMenus?.(); W.logActivity(uid, 'admin-add', id); return { ok: true };
+    },
+    'POST /api/admin/admins/remove': (uid, _p, b) => {
+      if (!W.isOwner(uid)) throw E(403, 'Only the owner can manage admins.'); const id = String(b.id || ''); if (W.isOwner(id)) throw E(400, 'The owner cannot be removed.');
+      const before = W.adminList(); if (!before.includes(id)) throw E(404, 'That person is not an admin.'); W.setAdmins(before.filter(x => x !== id && !W.isOwner(x)));
+      bot.refreshMenus?.(); W.logActivity(uid, 'admin-remove', id); return { ok: true };
+    },
+    'POST /api/admin/admins/perm': (uid, _p, b) => {
+      if (!W.isOwner(uid)) throw E(403, 'Only the owner can manage admins.'); const id = String(b.id || ''), keys = Object.keys(bot.perms || {}), k = String(b.key || '');
+      if (W.isOwner(id) || !W.adminList().includes(id)) throw E(404, 'That person is not an admin you can change.'); if (!keys.includes(k)) throw E(400, 'Unknown permission.');
+      const P = W.load('_g', 'admin_perms', {}), cur = new Set(P[id] ?? keys); b.on ? cur.add(k) : cur.delete(k); P[id] = keys.filter(x => cur.has(x)); W.save('_g', 'admin_perms', P);
+      bot.refreshMenus?.(); W.logActivity(uid, 'admin-access', id, `${k} -> ${b.on ? 'on' : 'off'}`); return { ok: true };
+    },
+    'GET /api/admin/log': (uid, _p, _b, q) => {
+      need(uid, '🧾 Activity log'); const all = W.activityLog(300), per = 25, pages = Math.max(1, Math.ceil(all.length / per)), page = Math.min(Math.max(1, Number(q.get('page')) || 1), pages);
+      return { page, pages, items: all.slice((page - 1) * per, page * per).map(e => ({ t: e.t, actor: String(e.actor), name: e.actor === 'system' ? 'system' : W.prof(String(e.actor)).name || '', action: String(e.action || ''), target: String(e.target || ''), detail: String(e.detail || '') })) };
+    },
+    'GET /api/admin/deleted': uid => {
+      need(uid, '🗄 Deleted accounts'); const dir = `${W.DATA}/deleted`;
+      return { items: fs.existsSync(dir) ? fs.readdirSync(dir).slice(-50).reverse() : [] };
+    },
+    'GET /api/admin/jobs': uid => { need(uid, '📡 All sending'); return { jobs: W.allJobs().map(j => ({ uid: String(j.uid), name: W.prof(String(j.uid)).name || '', preview: String(j.preview || ''), sent: j.sent || 0, total: j.total || 0 })) }; },
+    'POST /api/admin/jobs/stop': (uid, _p, b) => {
+      need(uid, '📡 All sending'); const t = String(b.user || ''); if (!/^\d{1,20}$/.test(t)) throw E(400, 'Unknown user.'); const n = W.cancelJobs(t); if (!n) throw E(404, 'That user has no active post.');
+      W.logActivity(uid, 'stop-user-posts', t, String(n)); return { ok: true, stopped: n };
+    },
+    'POST /api/admin/poll': (uid, _p, b) => {
+      need(uid, '🗳 New poll'); const question = String(b.question ?? '').trim().slice(0, 300), options = (Array.isArray(b.options) ? b.options : []).map(x => String(x ?? '').trim().slice(0, 100)).filter(Boolean);
+      if (!question) throw E(400, 'Write the question first.'); if (options.length < 2 || options.length > 10) throw E(400, 'Give between 2 and 10 options.'); if (new Set(options).size !== options.length) throw E(400, 'Each option must be different.');
+      if (Date.now() - lastBroadcast < 60000) throw E(429, 'Something was just sent. Wait a minute before sending a poll.'); lastBroadcast = Date.now();
+      const aud = ['all', 'active', 'live'].includes(b.aud) ? b.aud : 'all', n = bot.pollNew(Number(uid), { question, options, anonymous: !!b.anonymous, multi: !!b.multi, aud }); W.logActivity(uid, 'app-poll', aud, `${n} users`); return { started: true, recipients: n };
+    },
+    'GET /api/admin/campaigns/:id': (uid, { id }) => { need(uid, '📊 Results'); const c = bot.campaignInfo(id); if (!c) throw E(404, 'That item no longer exists.'); return c; },
+    'POST /api/admin/campaigns/:id/close': (uid, { id }) => { need(uid, '📊 Results'); if (!bot.campaignClose(Number(uid), id)) throw E(400, 'This poll is already closed, is busy, or no longer exists.'); return { started: true }; },
+    'POST /api/admin/campaigns/:id/share': (uid, { id }) => { need(uid, '📊 Results'); if (!bot.campaignShare(Number(uid), id)) throw E(400, 'That item is busy or no longer exists.'); return { started: true }; },
+    'GET /api/post-options': uid => {                                 // what the composer needs: your lists, your groups, your remembered look
+      need(uid, '✍️ Post'); const pf = W.prof(uid);
+      return { lists: Object.keys(W.load(uid, 'lists', {})), groups: Object.entries(W.load(uid, 'groups', {})).map(([id, g]) => ({ id, name: g.subject || '(no name)' })).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 600), tc: pf.textColor || '#FFFFFF', font: pf.font ?? 0, bg: pf.color || '#128C7E' };
+    },
     'GET /api/templates': uid => {
       need(uid, '📋 My templates');
       return { templates: W.load(uid, 'templates', []).map((t, i) => ({ i, name: t.name, type: t.p?.type || 'text', preview: String(t.p?.text || t.p?.caption || '').slice(0, 80), bg: t.p?.bg || null })) };
@@ -408,7 +483,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     },
     'GET /api/messages': uid => {
       need(uid, '✉️ Messages');
-      return { messages: W.load(uid, 'msgs', []).filter(m => m.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(m => ({ id: m.id, type: m.type, text: m.type === 'text' ? m.text || '' : m.caption || '', at: m.at, repeat: m.repeat || 'none', target: targetInfo(m.target) })) };
+      return { messages: W.load(uid, 'msgs', []).filter(m => m.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(m => ({ id: m.id, type: m.type, text: m.type === 'text' ? m.text || '' : m.caption || '', at: m.at, repeat: m.repeat || 'none', days: m.days || [], target: targetInfo(m.target) })) };
     },
     'DELETE /api/messages/:id': (uid, { id }) => {
       need(uid, '✉️ Messages');
@@ -454,19 +529,20 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     'POST /api/messages': async (uid, _p, body) => {
       need(uid, '✉️ Messages');
       if (!W.linked(uid)) throw E(400, 'Link WhatsApp in the bot first.');
-      const text = String(body.text ?? '').trim(); if (!text) throw E(400, 'Write the message first.'); if (text.length > 2000) throw E(400, 'Keep it under 2000 characters.');
+      const mtype = ['image', 'video', 'audio', 'document'].includes(body.type) ? body.type : 'text', text = String(body.text ?? '').trim(), up = mtype === 'text' ? null : peekUpload(uid, body.upload, mtype);
+      if (mtype === 'text' && !text) throw E(400, 'Write the message first.'); if (text.length > (mtype === 'text' ? 2000 : 1000)) throw E(400, `Keep it under ${mtype === 'text' ? 2000 : 1000} characters.`);
       const target = cleanTarget(uid, body.target), n = W.targetCount(uid, target); if (!n) throw E(400, 'Nobody to send this to. Check who you picked.');
       const { max } = W.msgUsage(uid); if (!isAdm(uid) && n > max) throw E(400, `Too many recipients (${n}). The limit is ${max} per message.`);
-      const m = { type: 'text', text, target, id: Date.now() }, sg = W.checkSpam(uid, m); if (!sg.ok) throw E(400, `This message ${sg.reason}.`);
+      const m = mtype === 'text' ? { type: 'text', text, target, id: Date.now() } : { type: mtype, file: up.file, ...(mtype !== 'audio' && text ? { caption: text } : {}), ...(mtype === 'document' ? { fileName: up.fileName, mime: up.mime } : {}), target, id: Date.now() }, sg = W.checkSpam(uid, m); if (!sg.ok) throw E(400, `This message ${sg.reason}.`);
       if (body.when === 'later') {
-        const at = futureAt(body.at), M = W.load(uid, 'msgs', []); M.push({ ...m, at, repeat: 'none', status: 'scheduled' }); W.save(uid, 'msgs', M); W.logActivity(uid, 'app-schedule-message', m.id);
+        const at = futureAt(body.at), rp = repOpts(body), M = W.load(uid, 'msgs', []); M.push(withDom({ ...m, at, ...rp, status: 'scheduled' })); W.save(uid, 'msgs', M); W.logActivity(uid, 'app-schedule-message', m.id); if (mtype !== 'text') pend.delete(uid + ':' + body.upload);
         return { scheduled: true, at, recipients: n };
       }
       if (!W.isUp(uid)) throw E(400, 'WhatsApp is not connected right now.');
       const run = W.runMessage(uid, m); W.logActivity(uid, 'app-send-message', m.id);
       const early = await Promise.race([run.then(() => null, e => e), sleep(800)]);
       if (early instanceof Error) throw E(400, early.message);
-      run.catch(() => {}); return { started: true, recipients: n };
+      run.catch(() => {}); if (mtype !== 'text') pend.delete(uid + ':' + body.upload); return { started: true, recipients: n };
     },
     'POST /api/posts/:id/edit': (uid, { id }, body) => {
       need(uid, '🗓 Schedule a post');
