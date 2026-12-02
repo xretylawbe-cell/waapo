@@ -146,7 +146,7 @@ for (const [p, labels] of Object.entries({
   messages: ['📢 Messages', '📢 Broadcast', '🗳 New poll', '📊 Results', '📌 Pin notice', '📥 Admin inbox', '↩️ Reply user'],
   payments: ['💰 Payments', '🕒 Pending', '✅ Approve', '❌ Decline'],
   plans: ['🗂 Manage plans', '➕ Add plan', '✏️ Edit plan', '🗑 Remove plan', '📖 List plans'],
-  settings: ['⚙️ Settings', '💳 Pay link', '🏦 Bank details', '🔢 Default limit', '👥 Max audience', '📦 Batch size', '⏳ Trial days', '🧪 Toggle plan required', '📌 Pinned keyboard', '🌈 Button colours', '🤖 Auto session repair', '⏰ Reminder days', '🎁 Referral days', '🌐 Online payments', '🔑 Payment key', '🛡 Spam guard', '🔗 Max links per post', '🚫 Spam words', '📣 Reach-out max/day', '✉️ Message daily cap', '👥 Message max recipients'],
+  settings: ['⚙️ Settings', '🎨 App theme', '💳 Pay link', '🏦 Bank details', '🔢 Default limit', '👥 Max audience', '📦 Batch size', '⏳ Trial days', '🧪 Toggle plan required', '📌 Pinned keyboard', '🌈 Button colours', '🤖 Auto session repair', '⏰ Reminder days', '🎁 Referral days', '🌐 Online payments', '🔑 Payment key', '🛡 Spam guard', '🔗 Max links per post', '🚫 Spam words', '📣 Reach-out max/day', '✉️ Message daily cap', '👥 Message max recipients'],
   features: ['🧩 Features', '🌐 Default features', '🧑 User features'],
   running: ['📡 All sending'], deleted: ['🗄 Deleted accounts'], backup: ['💾 Backup now', '♻️ Restore backup'],
   sessions: ['🔌 Force unlink', '🧽 Repair user'],
@@ -258,6 +258,7 @@ F.phone = async (ctx, t, s) => {
   W.connect(ctx.from.id, 'code', number).catch(e => out(ctx, '❌ ' + esc(e.message)));
 };
 hooks.qr = async (uid, buf) => {
+  W.linkState[uid] = { ...(W.linkState[uid] || {}), qr: `data:image/png;base64,${buf.toString('base64')}`, qrAt: Date.now() };
   const s = St(uid), m = await tg.sendPhoto(uid, { source: buf }, { caption: 'Scan: WhatsApp → Linked devices → Link a device. Each QR stays valid ~2 minutes; the newest one is the live one.', ...keyboardFor(uid) });
   if (s.qrMsg) tg.deleteMessage(uid, s.qrMsg).catch(() => {}); s.qrMsg = m.message_id;
 };
@@ -1023,6 +1024,7 @@ async function fanOut(ctx, uids, fn, label) {                       // ~22 messa
   const tm = setTimeout(() => tg.deleteMessage(ctx.chat.id, m.message_id).catch(() => {}), 90000); tm.unref?.();
   return { ok, fail };
 }
+const fakeCtx = id => ({ from: { id }, chat: { id }, reply: (t, e) => tg.sendMessage(id, t, e) }), busyCamp = new Set();   // lets the app start things that normally report progress into the admin's Telegram chat
 const audienceOf = kind => users().filter(u => kind === 'active' ? (!W.expired(prof(u)) && !prof(u).paused) : kind === 'live' ? W.isUp(u) : true);
 const newCampaign = (ctx, o) => ({ id: Date.now(), at: Date.now(), by: ctx.from.id, sent: 0, failed: 0, closed: false, msgs: {}, pollIds: {}, votes: {}, counts: {}, totals: {}, reacts: {}, ...o });
 async function runCampaign(ctx, c, uids) {
@@ -1834,6 +1836,22 @@ function main() {
     ping(); setInterval(ping, 9 * 60e3).unref();
   }
   if (process.env.MINIAPP_ORIGIN) startApi({ port: Number(process.env.MINIAPP_PORT || 3000), origins: process.env.MINIAPP_ORIGIN.split(',').map(x => x.trim().replace(/\/$/, '')).filter(Boolean), token: CFG.token, W, canSee, isAdm, build: BUILD, bot: {
+    pollNew: (adminId, p) => { const uids = audienceOf(p.aud), ctx = fakeCtx(adminId); void runCampaign(ctx, newCampaign(ctx, { kind: 'poll', question: p.question, options: p.options, anonymous: !!p.anonymous, multi: !!p.multi, aud: p.aud }), uids); return uids.length; },
+    campaignInfo: id => {
+      const c = campaigns().find(x => x.id === Number(id)); if (!c) return null; const poll = c.kind === 'poll', t = poll ? pollTally(c) : null;
+      let who = null; if (poll && !c.anonymous) { const by = c.options.map(() => []); for (const [u, ids] of Object.entries(c.votes || {})) for (const n of ids) by[n]?.push(prof(u).name || u); who = c.options.map((o, n) => ({ option: o, names: by[n] })); }
+      return { id: c.id, kind: c.kind, at: c.at, title: String(poll ? c.question : c.text).slice(0, 120), closed: !!c.closed, anonymous: !!c.anonymous, sent: c.sent, failed: c.failed, options: poll ? c.options : [], counts: t ? t.counts : [], voters: t ? t.voters : 0, who, busy: busyCamp.has(String(c.id)),
+        report: campaignReport(c).replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&') };
+    },
+    campaignClose: (adminId, id) => {
+      const L = campaigns(), c = L.find(x => x.id === Number(id)); if (!c || c.kind !== 'poll' || c.closed || busyCamp.has(String(c.id))) return false; busyCamp.add(String(c.id));
+      void fanOut(fakeCtx(adminId), Object.keys(c.msgs), uid => tg.stopPoll(uid, c.msgs[uid]), 'Closing the poll').then(() => { c.closed = true; save('_g', 'campaigns', L); W.logActivity(adminId, 'poll-closed', c.id, ''); }).finally(() => busyCamp.delete(String(c.id))); return true;
+    },
+    campaignShare: (adminId, id) => {
+      const c = campaigns().find(x => x.id === Number(id)); if (!c || busyCamp.has(String(c.id))) return false; busyCamp.add(String(c.id));
+      void fanOut(fakeCtx(adminId), Object.keys(c.msgs), uid => tg.sendMessage(uid, `📊 Results\n\n${campaignReport(c)}`, { parse_mode: 'HTML' }), 'Sharing the results').finally(() => busyCamp.delete(String(c.id))); return true;
+    },
+    perms: PERMS, refreshMenus: () => refreshMenus(),
     featList: target => Object.entries(FEATURES).map(([k, f]) => ({ k, name: f.name, on: !!featState(target, k), custom: !!target && prof(target).feat?.[k] !== undefined })),
     featSet: (target, k, on) => { if (!FEATURES[k]) return false; if (target) { const p = prof(target); p.feat = { ...(p.feat || {}), [k]: !!on }; save(target, 'profile', p); } else { const g = load('_g', 'features', {}); g[k] = !!on; save('_g', 'features', g); } refreshMenus(); return true; },
     featReset: target => { const p = prof(target); delete p.feat; save(target, 'profile', p); refreshMenus(); },
@@ -1842,7 +1860,9 @@ function main() {
     campaigns: () => campaigns().slice(-10).reverse().map(c => ({ id: c.id, kind: c.kind, at: c.at, title: String(c.kind === 'poll' ? c.question : c.text).slice(0, 80), sent: c.sent, failed: c.failed, closed: !!c.closed, report: campaignReport(c).replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&') })),
     pinNotice: (adminId, text) => { const n = load('_g', 'notices', []); n.push({ text, at: Date.now() }); save('_g', 'notices', n.slice(-50)); const uids = users(); void (async () => { let sent = 0; for (const uid of uids) { try { const m = await tg.sendMessage(uid, `📌 ${text}`); await tg.pinChatMessage(uid, m.message_id, { disable_notification: true }).catch(() => {}); sent++; } catch {} await wait(45); } tg.sendMessage(adminId, `📌 Notice delivered to ${sent} user${sent === 1 ? '' : 's'}.`).catch(() => {}); })(); return uids.length; },
     replyUser: (uid, text) => tg.sendMessage(uid, `📩 Reply from admin:\n${text}`),
-    sendFile: (uid, text, filename, caption) => tg.sendDocument(uid, { source: Buffer.from(text || '—'), filename }, caption ? { caption } : {}), approvedNotice: (uid, planName, n) => { const us = St(Number(uid)); us.nav = ['home']; us.keyboardRows = MENUS.home.rows(Number(uid)); return tg.sendMessage(uid, `🎉 Payment approved! ${planName ? esc(planName) + ' plan: ' : ''}${n} days added. Your dashboard is updated ↓`, { parse_mode: 'HTML', ...keyboardFor(Number(uid)) }).catch(() => {}); }, declinedNotice: uid => tg.sendMessage(uid, '❌ Your payment receipt was declined. Contact the admin if you need help.').catch(() => {}), reachMax: () => Number(CFG.reachMax ?? 10), hasAdmin: () => !!CFG.admin, notifyAdmin: text => tg.sendMessage(CFG.admin, text, { parse_mode: 'HTML' }), esc, refDays: () => Number(CFG.refDays ?? 7), refLink: u => botUser ? `https://t.me/${botUser}?start=ref_${Number(u).toString(36)}` : '' } });
+    sendFile: (uid, text, filename, caption) => tg.sendDocument(uid, { source: Buffer.isBuffer(text) ? text : Buffer.from(text || '—'), filename }, caption ? { caption } : {}),
+    forgetUser: uid => { delete ST[Number(uid)]; },
+    forwardReceipt: async (uid, file, kind, caption) => { let sent = 0; for (const a of W.adminList()) { try { await (kind === 'image' ? tg.sendPhoto(a, { source: file }, { caption, parse_mode: 'HTML' }) : tg.sendDocument(a, { source: file }, { caption, parse_mode: 'HTML' })); sent++; } catch {} } return sent; }, approvedNotice: (uid, planName, n) => { const us = St(Number(uid)); us.nav = ['home']; us.keyboardRows = MENUS.home.rows(Number(uid)); return tg.sendMessage(uid, `🎉 Payment approved! ${planName ? esc(planName) + ' plan: ' : ''}${n} days added. Your dashboard is updated ↓`, { parse_mode: 'HTML', ...keyboardFor(Number(uid)) }).catch(() => {}); }, declinedNotice: uid => tg.sendMessage(uid, '❌ Your payment receipt was declined. Contact the admin if you need help.').catch(() => {}), reachMax: () => Number(CFG.reachMax ?? 10), hasAdmin: () => !!CFG.admin, notifyAdmin: text => tg.sendMessage(CFG.admin, text, { parse_mode: 'HTML' }), esc, refDays: () => Number(CFG.refDays ?? 7), refLink: u => botUser ? `https://t.me/${botUser}?start=ref_${Number(u).toString(36)}` : '' } });
   // Telegraf's launch promise remains pending for as long as polling runs.
   // Use its onLaunch callback for startup work instead of awaiting that promise.
   bot.launch({ allowedUpdates: ['message', 'edited_message', 'callback_query', 'my_chat_member', 'poll', 'poll_answer', 'message_reaction'] }, () => {

@@ -4,6 +4,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 
 // Telegram signs initData with a key derived from the bot token. https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
 export function verifyInitData(initData, botToken, maxAgeSec = 86400, now = Date.now()) {
@@ -124,6 +126,12 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     run.catch(() => {}); return { started: true };
   };
   let lastBroadcast = 0;
+  const THEMES = ['default', 'christmas', 'independence', 'valentine', 'newyear', 'ramadan', 'easter', 'halloween', 'ocean', 'sunset', 'custom'];
+  const themeNow = () => {                                          // the look everyone sees right now, honouring the optional start and end dates
+    const C = W.CFG, id = String(C.appTheme || 'default'), now = Date.now(), from = Number(C.appThemeFrom || 0), until = Number(C.appThemeUntil || 0);
+    if (!THEMES.includes(id) || id === 'default' || (from && now < from) || (until && now > until)) return { id: 'default' };
+    return { id, banner: String(C.appBanner || ''), accent: hexOk(C.appAccent) ? String(C.appAccent) : '' };
+  };
   const SETN = { limit: [1, 10000], maxAud: [1, 100000], batch: [1, 1000], trial: [0, 3650], refDays: [0, 365], spamMaxLinks: [0, 20], reachMax: [1, 50], msgDailyCap: [1, 2000], msgMaxRecipients: [1, 1000] };
   const SETT = { payLink: 500, bank: 500, spamWords: 1000 }, SETB = ['require', 'kbPinned', 'autoRepair', 'spamGuard'];
   const planClean = (b, partial) => {
@@ -154,7 +162,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     'GET /api/me': uid => {
       const p = W.prof(uid), C = Object.values(W.load(uid, 'contacts', {})), me = W.waMe(uid), now = Date.now();
       return {
-        id: uid, name: p.name || '', role: W.isOwner(uid) ? 'owner' : isAdm(uid) ? 'admin' : 'user', build,
+        id: uid, name: p.name || '', role: W.isOwner(uid) ? 'owner' : isAdm(uid) ? 'admin' : 'user', build, theme: themeNow(),
         wa: { linked: W.linked(uid), up: W.isUp(uid), number: me?.number || '', name: me?.name || '' },
         plan: { name: p.plan || '', expires: p.expires || null, expired: W.expired(p), paused: !!p.paused, daysLeft: p.expires ? Math.ceil((p.expires - now) / 864e5) : null },
         usage: { today: p.sent?.n || 0, limit: p.limit, total: p.total || 0 },
@@ -163,7 +171,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
           scheduledPosts: W.load(uid, 'posts', []).filter(x => x.status === 'scheduled').length, scheduledMessages: W.load(uid, 'msgs', []).filter(x => x.status === 'scheduled').length,
           lists: Object.keys(W.load(uid, 'lists', {})).length + Object.keys(W.load(uid, 'grouplists', {})).length
         },
-        features: { post: canSee(uid, '✍️ Post'), schedule: canSee(uid, '🗓 Schedule a post'), messages: canSee(uid, '✉️ Messages'), sending: canSee(uid, '📡 Sending now'), lists: canSee(uid, '🏷 Lists'), glists: canSee(uid, '📚 Group lists'), inbox: canSee(uid, '📩 Inbox'), tpl: canSee(uid, '📋 My templates'), apoll: canSee(uid, '🗳 New poll'), alog: canSee(uid, '🧾 Activity log'), adel: canSee(uid, '🗄 Deleted accounts'), ajobs: canSee(uid, '📡 All sending'), aadm: W.isOwner(uid), aset: canSee(uid, '🔢 Default limit'), afeat: canSee(uid, '🌐 Default features'), ufeat: canSee(uid, '🧑 User features'), apl: canSee(uid, '📖 List plans'), abc: canSee(uid, '📢 Broadcast'), anot: canSee(uid, '📌 Pin notice'), ares: canSee(uid, '📊 Results'), ain: canSee(uid, '📥 Admin inbox'), arep: canSee(uid, '↩️ Reply user'), links: canSee(uid, '🔗 Group links'), deadl: canSee(uid, '🧾 Review dead links'), clean: canSee(uid, '🧹 Clean dead links'), exportn: canSee(uid, '📤 Export numbers'), dedupe: canSee(uid, '🧹 Fix duplicates'), admin: canSee(uid, '🛠 Admin'), au: canSee(uid, '📋 List users'), ap: canSee(uid, '🕒 Pending'), contacts: canSee(uid, '📈 Summary'), reach: canSee(uid, '📊 Reach-out stats'), queue: canSee(uid, '🗂 Queue many'), col: canSee(uid, '⭐ Saved colours'), unsend: canSee(uid, '🗑 Delete a sent post'), media: canSee(uid, '🖼 Image'), ref: canSee(uid, '🎁 Refer a friend'), groups: canSee(uid, '👪 Groups & links'), excl: canSee(uid, '🚫 Exclusions'), plan: canSee(uid, '💳 Plan'), insights: canSee(uid, '📊 Insights') }
+        features: { post: canSee(uid, '✍️ Post'), schedule: canSee(uid, '🗓 Schedule a post'), messages: canSee(uid, '✉️ Messages'), sending: canSee(uid, '📡 Sending now'), lists: canSee(uid, '🏷 Lists'), glists: canSee(uid, '📚 Group lists'), inbox: canSee(uid, '📩 Inbox'), tpl: canSee(uid, '📋 My templates'), channels: canSee(uid, '📺 My channels'), tagc: canSee(uid, '🔢 Tag count'), tagm: canSee(uid, '🔀 Tag mode'), delacc: canSee(uid, '🗑 Delete account'), atheme: canSee(uid, '🎨 App theme'), abackup: canSee(uid, '💾 Backup now'), audata: canSee(uid, '📂 User data'), apoll: canSee(uid, '🗳 New poll'), alog: canSee(uid, '🧾 Activity log'), adel: canSee(uid, '🗄 Deleted accounts'), ajobs: canSee(uid, '📡 All sending'), aadm: W.isOwner(uid), aset: canSee(uid, '🔢 Default limit'), afeat: canSee(uid, '🌐 Default features'), ufeat: canSee(uid, '🧑 User features'), apl: canSee(uid, '📖 List plans'), abc: canSee(uid, '📢 Broadcast'), anot: canSee(uid, '📌 Pin notice'), ares: canSee(uid, '📊 Results'), ain: canSee(uid, '📥 Admin inbox'), arep: canSee(uid, '↩️ Reply user'), links: canSee(uid, '🔗 Group links'), deadl: canSee(uid, '🧾 Review dead links'), clean: canSee(uid, '🧹 Clean dead links'), exportn: canSee(uid, '📤 Export numbers'), dedupe: canSee(uid, '🧹 Fix duplicates'), admin: canSee(uid, '🛠 Admin'), au: canSee(uid, '📋 List users'), ap: canSee(uid, '🕒 Pending'), contacts: canSee(uid, '📈 Summary'), reach: canSee(uid, '📊 Reach-out stats'), queue: canSee(uid, '🗂 Queue many'), col: canSee(uid, '⭐ Saved colours'), unsend: canSee(uid, '🗑 Delete a sent post'), media: canSee(uid, '🖼 Image'), ref: canSee(uid, '🎁 Refer a friend'), groups: canSee(uid, '👪 Groups & links'), excl: canSee(uid, '🚫 Exclusions'), plan: canSee(uid, '💳 Plan'), insights: canSee(uid, '📊 Insights') }
       };
     },
     'GET /api/posts': uid => {
@@ -448,6 +456,77 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
       need(uid, '✍️ Post'); const pf = W.prof(uid);
       return { lists: Object.keys(W.load(uid, 'lists', {})), groups: Object.entries(W.load(uid, 'groups', {})).map(([id, g]) => ({ id, name: g.subject || '(no name)' })).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 600), tc: pf.textColor || '#FFFFFF', font: pf.font ?? 0, bg: pf.color || '#128C7E' };
     },
+    // ---- account: delete, cancel everything scheduled, tags, channels, receipts ----
+    'POST /api/account/delete': async (uid, _p, b) => {
+      need(uid, '🗑 Delete account'); if (W.isOwner(uid)) throw E(400, 'The owner account cannot be deleted here.');
+      if (String(b.confirm || '').trim().toUpperCase() !== 'DELETE') throw E(400, 'Type DELETE to confirm.');
+      W.logActivity(uid, 'account-delete', uid); await W.unlink(uid); W.dropUser(uid); bot.forgetUser?.(uid); return { ok: true };
+    },
+    'POST /api/posts/cancel-all': uid => {
+      need(uid, '🗓 Schedule a post'); const P = W.load(uid, 'posts', []); let n = 0; for (const p of P) if (p.status === 'scheduled') { p.status = 'cancelled'; n++; }
+      W.save(uid, 'posts', P); W.logActivity(uid, 'app-cancel-all-posts', String(n)); return { ok: true, cancelled: n };
+    },
+    'GET /api/tags': uid => {
+      const p = W.prof(uid); return { count: Number(p.tagN) || 0, mode: p.tagMode || 'shuffle', can: { count: canSee(uid, '🔢 Tag count'), mode: canSee(uid, '🔀 Tag mode') } };
+    },
+    'POST /api/tags': (uid, _p, b) => {
+      const p = W.prof(uid);
+      if (b.count !== undefined) { need(uid, '🔢 Tag count'); const n = Number(b.count); if (!Number.isInteger(n) || n < 1 || n > 20) throw E(400, 'Choose a whole number from 1 to 20.'); p.tagN = n; }
+      if (b.mode !== undefined) { need(uid, '🔀 Tag mode'); if (!['shuffle', 'new', 'viewed'].includes(b.mode)) throw E(400, 'Unknown tag mode.'); p.tagMode = b.mode; }
+      W.save(uid, 'profile', p); return { ok: true };
+    },
+    'POST /api/channels': async (uid, _p, b) => {
+      need(uid, '📺 My channels'); const link = String(b.link || '').trim(); if (!/whatsapp\.com\/channel\//i.test(link)) throw E(400, 'Paste a WhatsApp channel link.');
+      if (!W.isUp(uid)) throw E(400, 'WhatsApp is not connected right now.');
+      try { const c = await W.addChannel(uid, link); return { ok: true, name: c.name, role: c.role || '' }; } catch (e) { throw E(400, e.message || 'Could not add that channel.'); }
+    },
+    'POST /api/channels/delete': (uid, _p, b) => {
+      need(uid, '📺 My channels'); const H = W.load(uid, 'channels', {}), id = String(b.id || ''); if (!has(H, id)) throw E(404, 'That channel was already removed.');
+      delete H[id]; W.save(uid, 'channels', H); return { ok: true };
+    },
+    'POST /api/receipt': async (uid, _p, b) => {                      // the same as sending the receipt to the bot: it is queued for the admins and forwarded to them
+      need(uid, '💳 Plan'); const kind = b.kind === 'document' ? 'document' : 'image'; if (!W.adminList().length) throw E(400, 'Receipts cannot be reviewed because no admin is configured.');
+      const up = peekUpload(uid, b.upload, kind), pf = W.prof(uid), plans = W.load('_g', 'plans', []), plan = plans.find(x => String(x.id) === String(b.planId)) || plans.find(x => x.id === pf.pendingPlan);
+      if (plans.length && !plan) throw E(400, 'Choose a plan first.');
+      const pending = W.load('_g', 'pending_payments', []); pending.push({ uid: Number(uid), at: Date.now(), status: 'pending', planId: plan?.id, planName: plan?.name, days: plan?.days, price: plan?.price });
+      W.save('_g', 'pending_payments', pending); const e = s => String(s ?? '').replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' })[c]);
+      const sent = await bot.forwardReceipt(uid, up.file, kind, `🧾 Receipt from ${uid}${plan ? ` for <b>${e(plan.name)}</b> (${e(plan.price)}, ${plan.days} days)` : ''}. Use Admin → Payments to review.`);
+      if (!sent) { pending.pop(); W.save('_g', 'pending_payments', pending); throw E(502, 'Could not send the receipt to the admin. Try again.'); }
+      if (plan) { pf.pendingPlan = plan.id; W.save(uid, 'profile', pf); } pend.delete(uid + ':' + b.upload); W.logActivity(uid, 'app-receipt', plan?.name || ''); return { ok: true };
+    },
+    // ---- admin extras: backups and a user's data, delivered to the admin's chat with the bot ----
+    'POST /api/admin/backup': async uid => {
+      need(uid, '💾 Backup now'); const dir = fs.mkdtempSync(`${os.tmpdir()}/wa-status-backup-`), archive = `${dir}/backup.tgz`;
+      try {
+        execFileSync('tar', ['-czf', archive, W.DATA], { timeout: 120000 }); const enc = !!W.backupKey(); if (enc) W.encryptFile(archive, `${archive}.enc`, W.backupKey());
+        const buf = fs.readFileSync(enc ? `${archive}.enc` : archive); if (buf.length > 49e6) throw E(400, 'The backup is over 50 MB, which Telegram will not accept. Copy it from the server instead.');
+        await sendFile(uid, buf, enc ? 'wa-status-backup.tgz.enc' : 'wa-status-backup.tgz', `🔐 Everything: logins, schedules, contacts, settings.${enc ? ' Encrypted with your BACKUP_KEY.' : ' Not encrypted: set BACKUP_KEY in .env to encrypt it.'} Keep it private.`);
+        W.logActivity(uid, 'app-backup-now', '', `${Math.round(buf.length / 1024)} KB`); return { ok: true, size: buf.length };
+      } catch (e) { if (e?.status) throw e; throw E(500, 'The backup failed. Check the server.'); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    },
+    'POST /api/admin/users/:id/export': async (uid, { id }, b) => {
+      need(uid, '📂 User data'); if (!/^\d{1,20}$/.test(id) || !W.users().includes(id)) throw E(404, 'That user was not found.');
+      const what = String(b.what || 'all'), C = W.load(id, 'contacts', {}), G = W.load(id, 'groups', {}), Ls = W.load(id, 'links_seen', {});
+      const con = Object.entries(C).filter(([n]) => /^\d{7,15}$/.test(n)).sort((a, b2) => a[0].localeCompare(b2[0])), grp = Object.values(G), n0 = [];
+      W.logActivity(uid, 'user-data', id, what); let sent = 0;
+      if (what === 'contacts' || what === 'all') { if (con.length) { await sendFile(uid, toCsv([['Name', 'Phone', 'Source'], ...con.map(([n, c]) => [c.name || '', '+' + n, c.src || ''])]), `contacts-${id}.csv`, `📂 ${con.length} contacts of ${id}`); await sendFile(uid, con.map(([n, c]) => `BEGIN:VCARD\nVERSION:3.0\nFN:${(c.name || '+' + n).replace(/[\r\n]/g, ' ')}\nTEL;TYPE=CELL:+${n}\nEND:VCARD`).join('\n'), `contacts-${id}.vcf`); sent++; } }
+      if (what === 'groups' || what === 'all') { if (grp.length) { await sendFile(uid, toCsv([['Group', 'Members', 'Admin', 'Link'], ...grp.map(g => [g.subject || '', g.size || 0, g.role === 'admin' ? 'yes' : 'no', g.link || ''])]), `groups-${id}.csv`, `📂 ${grp.length} groups of ${id}`); sent++; } }
+      if (what === 'links' || what === 'all') { const v = Object.values(Ls); if (v.length) { await sendFile(uid, toCsv([['Link', 'Found in'], ...v.map(l => [l.url, G[l.group]?.subject || ''])]), `chat-links-${id}.csv`, `📂 ${v.length} chat links of ${id}`); sent++; } }
+      if (!sent) throw E(400, 'This user has nothing saved for that.'); return { ok: true, sent };
+    },
+    // ---- the look of the app: set by the owner or an admin with Settings access ----
+    'GET /api/admin/theme': uid => {
+      need(uid, '🎨 App theme'); const C = W.CFG;
+      return { id: THEMES.includes(C.appTheme) ? C.appTheme : 'default', banner: String(C.appBanner || ''), accent: hexOk(C.appAccent) ? C.appAccent : '', from: Number(C.appThemeFrom || 0) || null, until: Number(C.appThemeUntil || 0) || null, effective: themeNow() };
+    },
+    'POST /api/admin/theme': (uid, _p, b) => {
+      need(uid, '🎨 App theme'); const id = String(b.id || 'default'); if (!THEMES.includes(id)) throw E(400, 'Unknown theme.');
+      const banner = String(b.banner ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60), accent = b.accent ? String(b.accent) : ''; if (accent && !hexOk(accent)) throw E(400, 'Pick a valid accent colour.');
+      const t = v => { if (v === null || v === undefined || v === '') return 0; const n = Number(v); if (!Number.isFinite(n) || n < 0 || n > Date.now() + 800 * 864e5) throw E(400, 'Pick a valid date.'); return n; }, from = t(b.from), until = t(b.until);
+      if (from && until && until <= from) throw E(400, 'The end date must be after the start date.');
+      W.setCfg('appTheme', id); W.setCfg('appBanner', banner); W.setCfg('appAccent', accent.toUpperCase()); W.setCfg('appThemeFrom', from); W.setCfg('appThemeUntil', until);
+      W.logActivity(uid, 'app-theme', id, banner); return { ok: true, effective: themeNow() };
+    },
     'GET /api/templates': uid => {
       need(uid, '📋 My templates');
       return { templates: W.load(uid, 'templates', []).map((t, i) => ({ i, name: t.name, type: t.p?.type || 'text', preview: String(t.p?.text || t.p?.caption || '').slice(0, 80), bg: t.p?.bg || null })) };
@@ -590,7 +669,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
         wa: { linked: W.linked(uid), up: W.isUp(uid), number: me?.number || '' }, alerts: !!p.alerts, weekly: !!p.weekly, autoPrune: !!p.autoPrune,
         can: { alerts: canSee(uid, '🔔 Toggle alerts'), weekly: canSee(uid, '📰 Toggle weekly report'), prune: canSee(uid, '🧹 Toggle auto-prune'), repair: canSee(uid, '🧽 Repair session') },
         health: W.load(uid, 'health', { events: [] }).events.slice(-8).reverse().map(e => ({ t: e.t, kind: e.kind, detail: e.detail || '' })),
-        code: ls && Date.now() - ls.t < 170000 ? ls.code : null
+        code: ls?.code && Date.now() - ls.t < 170000 ? ls.code : null, qr: ls?.qr && Date.now() - ls.qrAt < 100000 ? ls.qr : null
       };
     },
     'POST /api/account/toggle': (uid, _p, b) => {
@@ -600,9 +679,9 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     },
     'POST /api/link': async (uid, _p, b) => {                          // same pairing-code flow as the bot's Phone code button
       if (W.isUp(uid)) throw E(400, 'WhatsApp is already connected.');
-      const n = parseNumbers(b.phone).items[0]; if (!n) throw E(400, 'Enter your WhatsApp number with country code.');
+      const qrMode = b.mode === 'qr', n = qrMode ? null : parseNumbers(b.phone).items[0]; if (!qrMode && !n) throw E(400, 'Enter your WhatsApp number with country code.');
       delete W.linkState[uid];
-      const run = W.connect(uid, 'code', n); run.catch(() => {});
+      const run = qrMode ? W.connect(uid, 'qr') : W.connect(uid, 'code', n); run.catch(() => {});
       try { await Promise.race([run, sleep(1500)]); } catch (e) { throw E(400, e.message || 'Could not start linking.'); }
       return { ok: true };
     },
