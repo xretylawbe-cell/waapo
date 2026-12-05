@@ -71,6 +71,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
   // ---- uploads: the page sends the raw file, we check it really is that kind of file, keep it, and hand back a one-time token ----
   const DOC = { pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', txt: 'text/plain', csv: 'text/csv', zip: 'application/zip', rtf: 'application/rtf', vcf: 'text/vcard' };
   const pend = new Map(), UP = { image: { max: 6e6, ext: 'jpg' }, video: { max: 16e6, ext: 'mp4' }, audio: { max: 8e6 }, document: { max: 16e6 } };
+  const thumbOk = t => typeof t === 'string' && t.length <= 9000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(t) ? t : undefined;   // a tiny picture the app draws so you can tell items apart
   const FONTV = [0, 1, 2, 6, 7, 8, 9, 10], hexOk = h => /^#[0-9a-f]{6}$/i.test(String(h || ''));
   const repOpts = b => {                                            // none / hourly / daily / weekly / monthly / chosen weekdays (0 = Sunday)
     const r = String(b.repeat || 'none'); if (!['none', 'hourly', 'daily', 'weekly', 'monthly', 'days'].includes(r)) throw E(400, 'Unknown repeat.');
@@ -176,7 +177,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     },
     'GET /api/posts': uid => {
       need(uid, '🗓 Schedule a post');
-      return { posts: W.load(uid, 'posts', []).filter(p => p.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(p => ({ id: p.id, type: p.type, text: p.type === 'text' ? p.text || '' : p.caption || '', at: p.at, repeat: p.repeat || 'none', days: p.days || [], bg: p.bg || null })) };
+      return { posts: W.load(uid, 'posts', []).filter(p => p.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(p => ({ id: p.id, type: p.type, text: p.type === 'text' ? p.text || '' : p.caption || '', at: p.at, repeat: p.repeat || 'none', days: p.days || [], bg: p.bg || null, tc: p.tc || null, thumb: p.thumb || null })) };
     },
     'DELETE /api/posts/:id': (uid, { id }) => {
       need(uid, '🗓 Schedule a post');
@@ -194,7 +195,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
         const caption = String(body.caption ?? '').trim(); if (caption.length > 700) throw E(400, 'Keep the caption under 700 characters.');
         p = { type: kind, file: takeUpload(uid, body.upload, kind), ...(kind !== 'audio' && caption ? { caption } : {}), bg: pf.color, tc: pf.textColor, font: pf.font, aud: 'all', id };
       }
-      Object.assign(p, postOpts(uid, body.opts));
+      Object.assign(p, postOpts(uid, body.opts)); { const th = thumbOk(body.thumb); if (th) p.thumb = th; }
       const sg = W.checkSpam(uid, p); if (!sg.ok) throw E(400, `This post ${sg.reason}.`);
       const name = String(body.saveAs ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 30);
       if (name && canSee(uid, '📄 Templates')) { const T = W.load(uid, 'templates', []); if (T.length < 30) { T.push({ name, p: { ...p, id: undefined } }); W.save(uid, 'templates', T); } }
@@ -208,7 +209,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
       items.forEach((it, i) => {
         const type = has(UP, it?.type) ? it.type : null; if (!type) throw E(400, `File ${i + 1} has an unknown type.`);
         const caption = String(it.caption ?? '').trim(); if (caption.length > 700) throw E(400, `Caption ${i + 1} is over 700 characters.`);
-        const p = { type, file: takeUpload(uid, it.upload, type), ...(type !== 'audio' && caption ? { caption } : {}), bg: pf.color, tc: pf.textColor, font: pf.font, aud: 'all', exclude: [], excludeLists: [], excludeGroups: [], id: base + i, at: at + i * gap, repeat: 'none', status: 'scheduled' };
+        const p = { type, file: takeUpload(uid, it.upload, type), ...(thumbOk(it.thumb) ? { thumb: it.thumb } : {}), ...(type !== 'audio' && caption ? { caption } : {}), bg: pf.color, tc: pf.textColor, font: pf.font, aud: 'all', exclude: [], excludeLists: [], excludeGroups: [], id: base + i, at: at + i * gap, repeat: 'none', status: 'scheduled' };
         const sg = W.checkSpam(uid, p); if (!sg.ok) throw E(400, `Post ${i + 1} ${sg.reason}.`); made.push(p);
       });
       const P = W.load(uid, 'posts', []); P.push(...made); W.save(uid, 'posts', P); items.forEach(it => pend.delete(uid + ':' + it.upload)); W.logActivity(uid, 'app-queue-many', made.length);
@@ -562,7 +563,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
     },
     'GET /api/messages': uid => {
       need(uid, '✉️ Messages');
-      return { messages: W.load(uid, 'msgs', []).filter(m => m.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(m => ({ id: m.id, type: m.type, text: m.type === 'text' ? m.text || '' : m.caption || '', at: m.at, repeat: m.repeat || 'none', days: m.days || [], target: targetInfo(m.target) })) };
+      return { messages: W.load(uid, 'msgs', []).filter(m => m.status === 'scheduled').sort((a, b) => a.at - b.at).slice(0, 100).map(m => ({ id: m.id, type: m.type, text: m.type === 'text' ? m.text || '' : m.caption || '', at: m.at, repeat: m.repeat || 'none', days: m.days || [], target: targetInfo(m.target), thumb: m.thumb || null, fileName: m.fileName || '' })) };
     },
     'DELETE /api/messages/:id': (uid, { id }) => {
       need(uid, '✉️ Messages');
@@ -612,7 +613,7 @@ export function startApi({ port = 3000, origins = [], token, W, canSee, isAdm, b
       if (mtype === 'text' && !text) throw E(400, 'Write the message first.'); if (text.length > (mtype === 'text' ? 2000 : 1000)) throw E(400, `Keep it under ${mtype === 'text' ? 2000 : 1000} characters.`);
       const target = cleanTarget(uid, body.target), n = W.targetCount(uid, target); if (!n) throw E(400, 'Nobody to send this to. Check who you picked.');
       const { max } = W.msgUsage(uid); if (!isAdm(uid) && n > max) throw E(400, `Too many recipients (${n}). The limit is ${max} per message.`);
-      const m = mtype === 'text' ? { type: 'text', text, target, id: Date.now() } : { type: mtype, file: up.file, ...(mtype !== 'audio' && text ? { caption: text } : {}), ...(mtype === 'document' ? { fileName: up.fileName, mime: up.mime } : {}), target, id: Date.now() }, sg = W.checkSpam(uid, m); if (!sg.ok) throw E(400, `This message ${sg.reason}.`);
+      const m = mtype === 'text' ? { type: 'text', text, target, id: Date.now() } : { type: mtype, file: up.file, ...(mtype !== 'audio' && text ? { caption: text } : {}), ...(mtype === 'document' ? { fileName: up.fileName, mime: up.mime } : {}), target, id: Date.now() }, sg = ((thumbOk(body.thumb) && mtype !== 'text') && (m.thumb = body.thumb), W.checkSpam(uid, m)); if (!sg.ok) throw E(400, `This message ${sg.reason}.`);
       if (body.when === 'later') {
         const at = futureAt(body.at), rp = repOpts(body), M = W.load(uid, 'msgs', []); M.push(withDom({ ...m, at, ...rp, status: 'scheduled' })); W.save(uid, 'msgs', M); W.logActivity(uid, 'app-schedule-message', m.id); if (mtype !== 'text') pend.delete(uid + ':' + body.upload);
         return { scheduled: true, at, recipients: n };
